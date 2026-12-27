@@ -50,22 +50,26 @@ func dprintf(f string, a ...interface{}) {
 
 // mirrorFS implements billy.Filesystem backed by a local cache mirrored from WebDAV.
 type mirrorFS struct {
-	client    *gowebdav.Client
-	root      string
-	cache     string
-	metaDir   string // dirty markers live OUTSIDE the exported cache tree
-	mu        sync.Mutex
-	listMu    sync.Mutex           // serializes listDir (low-frequency; prevents map races)
-	loaded    map[string]bool      // dirs whose listing has been fetched
-	listedAt  map[string]time.Time // when a dir was last listed from remote (TTL refresh)
-	dirTTL    time.Duration        // 0 disables refresh
-	sizeHint  map[string]int64     // remote size for unfetched placeholders
-	pending   map[string]bool      // true = local sparse placeholder, content NOT downloaded yet
-	dirty     map[string]time.Time // path -> last modification time (unsynced)
-	uploading map[string]bool
-	stop      chan struct{}
-	onGone    func() // called once when the remote root is gone (404)
-	goneOnce  sync.Once
+	client     *gowebdav.Client
+	auth       gowebdav.Authorizer // shared with client; used for streaming PUT
+	baseURL    string
+	httpClient *http.Client
+	root       string
+	cache      string
+	metaDir    string // dirty markers live OUTSIDE the exported cache tree
+	mu         sync.Mutex
+	listMu     sync.Mutex           // serializes listDir (low-frequency; prevents map races)
+	mkdirMu    sync.Mutex           // serializes remote parent creation on 409 retry
+	loaded     map[string]bool      // dirs whose listing has been fetched
+	listedAt   map[string]time.Time // when a dir was last listed from remote (TTL refresh)
+	dirTTL     time.Duration        // 0 disables refresh
+	sizeHint   map[string]int64     // remote size for unfetched placeholders
+	pending    map[string]bool      // true = local sparse placeholder, content NOT downloaded yet
+	dirty      map[string]time.Time // path -> last modification time (unsynced)
+	uploading  map[string]bool
+	stop       chan struct{}
+	onGone     func() // called once when the remote root is gone (404)
+	goneOnce   sync.Once
 }
 
 // checkGone inspects a WebDAV error. If it is a 404, it verifies whether the
@@ -83,14 +87,15 @@ func (f *mirrorFS) checkGone(err error) {
 	}()
 }
 
-func newMirrorFS(client *gowebdav.Client, root, cache string, dirTTL time.Duration) *mirrorFS {
+func newMirrorFS(client *gowebdav.Client, auth gowebdav.Authorizer, baseURL string, httpClient *http.Client, root, cache string, dirTTL time.Duration) *mirrorFS {
 	os.MkdirAll(cache, 0755)
 	// Meta dir is a SIBLING of the cache root (outside the exported tree), so
 	// dirty markers are never exposed through the mounted volume.
 	metaDir := filepath.Join(filepath.Dir(cache), "."+filepath.Base(cache)+"-meta")
 	os.MkdirAll(metaDir, 0755)
 	f := &mirrorFS{
-		client: client, root: root, cache: cache, metaDir: metaDir,
+		client: client, auth: auth, baseURL: baseURL, httpClient: httpClient,
+		root: root, cache: cache, metaDir: metaDir,
 		loaded: map[string]bool{}, listedAt: map[string]time.Time{}, dirTTL: dirTTL,
 		sizeHint: map[string]int64{},
 		pending:  map[string]bool{},
@@ -455,6 +460,70 @@ func (f *mirrorFS) fetchFile(v string) error {
 	return nil
 }
 
+// putStream uploads file to the WebDAV path of v directly with PUT and a known
+// Content-Length. gowebdav's WriteStream would send an extra MKCOL for the
+// parent directory on every call, which can return 423 Locked when several
+// large uploads start concurrently and adds an unnecessary RTT. Auth goes
+// through the same Authorizer as the gowebdav client (Basic/Digest/etc.).
+func (f *mirrorFS) putStream(v string, file *os.File, size int64) error {
+	remote := f.remote(v)
+	uri := gowebdav.PathEscape(gowebdav.Join(f.baseURL, remote))
+	auth, body := f.auth.NewAuthenticator(file)
+	defer auth.Close()
+	retried409 := false
+	for attempt := 0; attempt < 6; attempt++ {
+		req, err := http.NewRequest("PUT", uri, body)
+		if err != nil {
+			return err
+		}
+		req.ContentLength = size
+		if err := auth.Authorize(f.httpClient, req, remote); err != nil {
+			return err
+		}
+		rs, err := f.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		redo, verr := auth.Verify(f.httpClient, rs, remote)
+		if verr != nil {
+			rs.Body.Close()
+			return verr
+		}
+		if redo {
+			rs.Body.Close()
+			body, err = req.GetBody()
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		io.Copy(io.Discard, rs.Body)
+		rs.Body.Close()
+		if rs.StatusCode == 200 || rs.StatusCode == 201 || rs.StatusCode == 204 {
+			return nil
+		}
+		// Parent collection missing (e.g. an earlier remote MKCOL failed):
+		// create it once and retry the PUT.
+		if rs.StatusCode == 409 && !retried409 {
+			retried409 = true
+			parent := path.Dir(remote)
+			f.mkdirMu.Lock()
+			err = f.client.MkdirAll(parent, 0755)
+			f.mkdirMu.Unlock()
+			if err != nil {
+				return err
+			}
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+			body = io.NopCloser(file)
+			continue
+		}
+		return gowebdav.NewPathError("Write", remote, rs.StatusCode)
+	}
+	return gowebdav.NewPathError("Write", remote, 409)
+}
+
 // pushFile uploads a dirty local file to WebDAV.
 func (f *mirrorFS) pushFile(v string) error {
 	f.mu.Lock()
@@ -492,7 +561,7 @@ func (f *mirrorFS) pushFile(v string) error {
 		if err != nil {
 			return err
 		}
-		err = f.client.WriteStream(f.remote(v), file, 0644)
+		err = f.putStream(v, file, info.Size())
 		file.Close()
 		if err != nil {
 			f.checkGone(err)
@@ -1147,7 +1216,8 @@ func main() {
 		return
 	}
 
-	client := gowebdav.NewClient(*url, *user, *pass)
+	auth := gowebdav.NewAutoAuth(*user, *pass)
+	client := gowebdav.NewAuthClient(*url, auth)
 	baseTransport := &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: *insecure},
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -1162,8 +1232,20 @@ func main() {
 	// stream up/down. Dial/TLS/response-header timeouts catch dead servers;
 	// long body transfers are not killed mid-flight.
 	client.SetTimeout(0)
+	httpClient := &http.Client{
+		Transport: baseTransport,
+		CheckRedirect: func(rq *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if via[0].Header.Get(gowebdav.XInhibitRedirect) != "" {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 
-	fs := newMirrorFS(client, *remotePath, *cacheDir, time.Duration(*dirTTLSec)*time.Second)
+	fs := newMirrorFS(client, auth, *url, httpClient, *remotePath, *cacheDir, time.Duration(*dirTTLSec)*time.Second)
 	if _, err := fs.client.Stat(fs.remote("/")); err != nil {
 		log.Fatalf("WebDAV root unreachable: %v", err)
 	}
