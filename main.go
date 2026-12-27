@@ -7,7 +7,7 @@
 //	                                    |
 //	                              mount_nfs -> mountpoint
 //
-// Design: a local mirror cache (default ~/.webdav-mount/cache) mirrors the WebDAV tree.
+// Design: a local mirror cache (default /tmp/webdav-mount/cache) mirrors the WebDAV tree.
 //   - Reads: lazily fetch directory listings (PROPFIND) and file contents (GET)
 //     into the cache, then serve NFS from real local files (reliable seek/random read).
 //   - Writes: go to the local cache (fast); pushed back to WebDAV via PUT on
@@ -140,6 +140,9 @@ func (f *mirrorFS) markDirty(v string, t time.Time) {
 	f.dirty[v] = t
 	f.mu.Unlock()
 	mp := f.metaPath(v)
+	if _, err := os.Stat(mp); err == nil {
+		return // marker already on disk; avoid rewriting it per WRITE chunk
+	}
 	os.MkdirAll(filepath.Dir(mp), 0755)
 	if err := os.WriteFile(mp, []byte(t.Format(time.RFC3339Nano)), 0644); err != nil {
 		dprintf("markDirty sidecar %q: %v", v, err)
@@ -390,16 +393,21 @@ func (f *mirrorFS) fetchDir(v string) error {
 	if len(subdirs) == 0 {
 		return nil
 	}
+	f.mu.Lock()
+	todo := make([]string, 0, len(subdirs))
+	for _, d := range subdirs {
+		if !f.loaded[d] {
+			todo = append(todo, d)
+		}
+	}
+	f.mu.Unlock()
+	if len(todo) == 0 {
+		return nil
+	}
 	go func() {
 		sem := make(chan struct{}, 8)
 		var wg sync.WaitGroup
-		for _, d := range subdirs {
-			f.mu.Lock()
-			done := f.loaded[d]
-			f.mu.Unlock()
-			if done {
-				continue
-			}
+		for _, d := range todo {
 			sem <- struct{}{}
 			wg.Add(1)
 			go func(d string) {
@@ -473,14 +481,34 @@ func (f *mirrorFS) pushFile(v string) error {
 		f.clearDirty(v)
 		return nil
 	}
-	data, err := os.ReadFile(f.local(v))
+	lp := f.local(v)
+	info, err := os.Stat(lp)
 	if err != nil {
 		return err
 	}
-	if err := f.client.Write(f.remote(v), data, 0644); err != nil {
-		f.checkGone(err)
-		log.Printf("pushFile %q failed: %v", v, err)
-		return err
+	if info.Size() > 8<<20 {
+		// Large file: stream from disk instead of loading it entirely into RAM.
+		file, err := os.Open(lp)
+		if err != nil {
+			return err
+		}
+		err = f.client.WriteStream(f.remote(v), file, 0644)
+		file.Close()
+		if err != nil {
+			f.checkGone(err)
+			log.Printf("pushFile %q failed: %v", v, err)
+			return err
+		}
+	} else {
+		data, err := os.ReadFile(lp)
+		if err != nil {
+			return err
+		}
+		if err := f.client.Write(f.remote(v), data, 0644); err != nil {
+			f.checkGone(err)
+			log.Printf("pushFile %q failed: %v", v, err)
+			return err
+		}
 	}
 	f.mu.Lock()
 	// Only clear dirty if it wasn't re-marked during the PUT. Otherwise the
@@ -557,13 +585,33 @@ func (f *mirrorFS) syncLoop() {
 				}
 			}
 			f.mu.Unlock()
-			for _, p := range paths {
-				f.pushFile(p)
-			}
+			f.pushPaths(paths)
 		case <-f.stop:
 			return
 		}
 	}
+}
+
+// pushPaths uploads dirty files with bounded concurrency so a batch of saves
+// (or many small files) does not serialize on one PUT per RTT.
+func (f *mirrorFS) pushPaths(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	for _, p := range paths {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := f.pushFile(p); err != nil {
+				dprintf("sync %q: %v", p, err)
+			}
+		}(p)
+	}
+	wg.Wait()
 }
 
 func (f *mirrorFS) syncAll() {
@@ -573,11 +621,7 @@ func (f *mirrorFS) syncAll() {
 		paths = append(paths, p)
 	}
 	f.mu.Unlock()
-	for _, p := range paths {
-		if err := f.pushFile(p); err != nil {
-			log.Printf("final sync %q: %v", p, err)
-		}
-	}
+	f.pushPaths(paths)
 }
 
 // ---------- billy.Filesystem ----------
@@ -679,11 +723,25 @@ func (f *mirrorFS) Stat(v string) (os.FileInfo, error) {
 		return st, nil
 	}
 	parent := path.Dir(v)
-	if parent != "/" {
+	f.mu.Lock()
+	loaded := f.loaded[parent]
+	stale := loaded && f.dirTTL > 0 && time.Since(f.listedAt[parent]) >= f.dirTTL
+	f.mu.Unlock()
+	if parent != "/" || !loaded || stale {
 		f.fetchDir(parent)
 	}
 	if st, err := os.Stat(lp); err == nil {
 		return st, nil
+	}
+	// Negative lookup: if the parent listing is current, a missing local entry
+	// means it does not exist remotely. Do NOT probe remote here: macOS sends
+	// LOOKUP for every new file before CREATE, so a remote STAT would add one
+	// full RTT to every file creation.
+	f.mu.Lock()
+	parentLoaded := f.loaded[parent]
+	f.mu.Unlock()
+	if parentLoaded {
+		return nil, os.ErrNotExist
 	}
 	info, err := f.client.Stat(f.remote(v))
 	if err != nil {
@@ -735,12 +793,24 @@ func (f *mirrorFS) Remove(v string) error {
 	return nil
 }
 func (f *mirrorFS) MkdirAll(v string, perm os.FileMode) error {
-	if err := os.MkdirAll(f.local(v), perm); err != nil {
+	k := key(v)
+	_, statErr := os.Stat(f.local(k))
+	isNew := os.IsNotExist(statErr)
+	if err := os.MkdirAll(f.local(k), perm); err != nil {
 		return err
 	}
-	if err := f.client.MkdirAll(f.remote(v), perm); err != nil {
+	if err := f.client.MkdirAll(f.remote(k), perm); err != nil {
 		f.checkGone(err)
 		return err
+	}
+	if isNew {
+		// A freshly created dir is empty; mark it loaded so opening files in it
+		// does not trigger a remote PROPFIND (and so it is not mistaken for an
+		// unlisted existing dir).
+		f.mu.Lock()
+		f.loaded[k] = true
+		f.listedAt[k] = time.Now()
+		f.mu.Unlock()
 	}
 	return nil
 }
@@ -793,11 +863,12 @@ func (f *mirrorFS) Lstat(v string) (os.FileInfo, error) { return f.Stat(v) }
 func (f *mirrorFS) Symlink(t, l string) error           { return fmt.Errorf("symlinks unsupported") }
 func (f *mirrorFS) Readlink(l string) (string, error)   { return "", os.ErrNotExist }
 func (f *mirrorFS) Chroot(v string) (billy.Filesystem, error) {
-	nf := *f
-	nf.cache = f.local(v)
-	nf.loaded = map[string]bool{}
-	nf.listedAt = map[string]time.Time{}
-	return &nf, nil
+	// Single-root export: go-nfs never calls Chroot. Returning f for "/" avoids
+	// copying the live struct (mutex/maps) and keeps go vet clean.
+	if key(v) != "/" {
+		return nil, fmt.Errorf("chroot %q unsupported", v)
+	}
+	return f, nil
 }
 
 // mFile wraps a local *os.File; Close pushes writes back to WebDAV.
@@ -947,6 +1018,12 @@ func main() {
 	dbg := flag.Bool("debug", false, "debug logging")
 	flag.Parse()
 	debug = *dbg
+	if !debug {
+		// go-nfs logs a bogus "err loading attrs ... file does not exist" for
+		// every CREATE in a subdirectory (it stats the bare filename). Silence
+		// upstream noise unless -debug is on; real errors still reach the client.
+		nfs.Log.SetLevel(nfs.FatalLevel)
+	}
 	// Uninstall only needs the volume path; handle it before any required-arg
 	// checks so `-uninstall-login` works with just --volume-path.
 	if *uninstallLogin {
@@ -990,8 +1067,7 @@ func main() {
 		*volumePath = *oldMount
 	}
 	if *cacheDir == "" {
-		h, _ := os.UserHomeDir()
-		*cacheDir = filepath.Join(h, ".webdav-mount", "cache")
+		*cacheDir = "/tmp/webdav-mount/cache"
 	}
 	// Expand ~ and default to /Volumes/NAS (macOS standard mount location).
 	home, _ := os.UserHomeDir()
@@ -1072,9 +1148,20 @@ func main() {
 	}
 
 	client := gowebdav.NewClient(*url, *user, *pass)
-	baseTransport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure}}
+	baseTransport := &http.Transport{
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: *insecure},
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+	}
 	client.SetTransport(baseTransport)
-	client.SetTimeout(60 * time.Second)
+	// No whole-request timeout: multi-GB files can take longer than a minute to
+	// stream up/down. Dial/TLS/response-header timeouts catch dead servers;
+	// long body transfers are not killed mid-flight.
+	client.SetTimeout(0)
 
 	fs := newMirrorFS(client, *remotePath, *cacheDir, time.Duration(*dirTTLSec)*time.Second)
 	if _, err := fs.client.Stat(fs.remote("/")); err != nil {

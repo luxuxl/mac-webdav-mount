@@ -91,7 +91,7 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 | `-dir-cache-ttl` | `30` | 目录缓存刷新间隔（秒）。打开文件夹时若缓存超时会重新列远端，从而看到其他设备的改动；0 关闭刷新 |
 | `-install-login` | false | 用当前参数安装一个开机自启的 LaunchDaemon，然后退出（需 sudo）|
 | `-uninstall-login` | false | 卸载当前卷对应的 LaunchDaemon，然后退出（需 sudo）|
-| `-cache` | `~/.webdav-mount/cache` | 本地镜像缓存目录（建议指定 `/tmp/<名>` 避免占用家目录）|
+| `-cache` | `/tmp/webdav-mount/cache` | 本地镜像缓存目录（默认在 `/tmp`；多卷请各指定不同目录）|
 | `-debug` | false | 调试日志 |
 
 旧参数 `-name` / `-remote` / `-volume-name` / `-mount` 仍作别名兼容。
