@@ -86,5 +86,5 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             -H "Content-Type: application/json" \
             -d '{"ref":"main"}' \
-            https://api.github.com/repos/luxuxl/webdav-mount-mac/actions/workflows/update-tap.yml/dispatches
+            https://api.github.com/repos/luxuxl/mac-webdav-mount/actions/workflows/update-tap.yml/dispatches
           echo "tap update triggered"

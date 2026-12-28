@@ -1,4 +1,4 @@
-# webdav-mount-mac
+# mac-webdav-mount
 
 在 macOS 上把 WebDAV 挂载成一块磁盘。思路与 FUSE-T 相同：**用户态 NFSv3 服务器 + WebDAV 客户端**，通过 `mount_nfs` 挂到系统，不依赖内核扩展、不依赖 rclone。
 
@@ -22,13 +22,13 @@ WebDAV(HTTPS) --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂�
 ```bash
 brew tap luxuxl/tap
 brew trust luxuxl/tap        # 新 tap 首次需信任
-brew install webdav-mount-mac
+brew install mac-webdav-mount
 ```
 
 **预编译二进制**（不用 Homebrew 的话）：
 
 ```bash
-# 从 https://github.com/luxuxl/webdav-mount-mac/releases/latest 下载
+# 从 https://github.com/luxuxl/mac-webdav-mount/releases/latest 下载
 # webdav-mount-<版本>-arm64.tar.gz，然后：
 tar -xzf webdav-mount-*.tar.gz
 sudo install -m 755 webdav-mount /usr/local/bin/
@@ -37,8 +37,8 @@ sudo install -m 755 webdav-mount /usr/local/bin/
 **从源码构建**（需要 Go 1.25+）：
 
 ```bash
-git clone https://github.com/luxuxl/webdav-mount-mac.git
-cd webdav-mount-mac && go build -o webdav-mount .
+git clone https://github.com/luxuxl/mac-webdav-mount.git
+cd mac-webdav-mount && go build -o webdav-mount .
 ```
 
 依赖库：`willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`。运行时只需 `webdav-mount` 一个二进制，无需 Go。

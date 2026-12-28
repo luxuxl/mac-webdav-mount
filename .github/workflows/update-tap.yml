@@ -1,7 +1,7 @@
 name: Update Homebrew tap on release
 
 # Release 发布/编辑时，把版本号、两个架构的下载地址与 sha256 同步到
-# luxuxl/homebrew-tap 的 Formula/webdav-mount-mac.rb。
+# luxuxl/homebrew-tap 的 Formula/mac-webdav-mount.rb。
 on:
   workflow_dispatch:
   release:
@@ -53,7 +53,7 @@ jobs:
           SHA_INTEL=$(curl -sSL "$URL_INTEL" | shasum -a 256 | awk '{print $1}')
           echo "sha arm64=${SHA_ARM:0:12} intel=${SHA_INTEL:0:12}"
 
-          F="tap/Formula/webdav-mount-mac.rb"
+          F="tap/Formula/mac-webdav-mount.rb"
           python3 - "$F" "$VER" "$URL_ARM" "$SHA_ARM" "$URL_INTEL" "$SHA_INTEL" <<'PY'
           import sys, re
           f, ver, ua, sa, ui, si = sys.argv[1:7]
@@ -80,11 +80,11 @@ jobs:
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Formula/webdav-mount-mac.rb
+          git add Formula/mac-webdav-mount.rb
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            VER=$(grep -oE 'version "[^"]+"' Formula/webdav-mount-mac.rb | head -1 | cut -d'"' -f2)
-            git commit -m "Update webdav-mount-mac to v${VER}"
+            VER=$(grep -oE 'version "[^"]+"' Formula/mac-webdav-mount.rb | head -1 | cut -d'"' -f2)
+            git commit -m "Update mac-webdav-mount to v${VER}"
             git push
           fi
