@@ -1,9 +1,11 @@
-# mac-webdav-mount
+# Mac WebDAV Mount
 
-在 macOS 上把 WebDAV 挂载成一块磁盘。思路与 FUSE-T 相同：**用户态 NFSv3 服务器 + WebDAV 客户端**，通过 `mount_nfs` 挂到系统，不依赖内核扩展、不依赖 rclone。
+在 macOS 上将 WebDAV 服务挂载成一块磁盘，相比于 Finder 自带挂载功能进行了一定优化
+
+思路借鉴了 FUSE-T：**用户态 NFSv3 服务器 + WebDAV 客户端**，通过 `mount_nfs` 挂到系统，不依赖内核扩展、不依赖 rclone。
 
 ```
-WebDAV(HTTPS) --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
+WebDAV Server --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
 ```
 
 ## 特性
