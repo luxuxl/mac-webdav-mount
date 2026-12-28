@@ -1080,7 +1080,7 @@ func main() {
 	warmupDepth := flag.Int("warmup-depth", 3, "directory levels to pre-list in background on startup (0 disables)")
 	dirTTLSec := flag.Int("dir-cache-ttl", 30, "seconds before re-listing a directory to pick up remote changes (0 disables refresh)")
 	insecure := flag.Bool("insecure", false, "skip TLS verification")
-	cacheDir := flag.String("cache", "", "local cache dir (default ~/.webdav-mount/cache)")
+	cacheDir := flag.String("cache", "", "local cache dir (default /tmp/webdav-mount/cache)")
 	noHosts := flag.Bool("no-hosts", false, "don't touch /etc/hosts (server shows as localhost)")
 	installLogin := flag.Bool("install-login", false, "install a LoginDaemon for this volume using current args, then exit (requires sudo)")
 	uninstallLogin := flag.Bool("uninstall-login", false, "remove the LoginDaemon for this volume, then exit (requires sudo)")
