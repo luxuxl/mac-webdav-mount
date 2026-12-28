@@ -1193,7 +1193,10 @@ func main() {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>/tmp/wm-%s.log</string>
     <key>StandardErrorPath</key>
@@ -1276,16 +1279,31 @@ func main() {
 	fmt.Printf("mount: sudo mount_nfs -o vers=3,tcp,port=%s,mountport=%s,nolocks,soft,timeo=50,retrans=3,acdirmin=0,acdirmax=0,acregmin=0,acregmax=0 %s:/ '%s'\n",
 		portOf(*listen), portOf(*listen), *serverName, mountPoint)
 
-	go autoMount(*serverName, *listen, mountPoint)
+	var shutdownOnce sync.Once
+	shutdown := func() {
+		shutdownOnce.Do(func() {
+			close(fs.stop)
+			// Best-effort flush; never block exit for more than 5s (a dead
+			// link can leave an upload stalled; dirty markers persist on disk).
+			done := make(chan struct{})
+			go func() { fs.syncAll(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				log.Printf("shutdown: flush timed out; exiting anyway")
+			}
+			exec.Command("umount", "-f", mountPoint).Run()
+		})
+		os.Exit(0)
+	}
+
+	go autoMount(*serverName, *listen, mountPoint, shutdown)
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sig
-		close(fs.stop)
-		fs.syncAll()
-		exec.Command("umount", "-f", mountPoint).Run()
-		listener.Close()
+		shutdown()
 	}()
 	if err := nfs.Serve(listener, cacheHandler); err != nil {
 		log.Fatalf("serve: %v", err)
@@ -1316,8 +1334,26 @@ func ensureHosts(name string) error {
 	return err
 }
 
-func autoMount(name, listen, mp string) {
+func autoMount(name, listen, mp string, onUnmounted func()) {
 	time.Sleep(400 * time.Millisecond)
+
+	// A previous instance that died abnormally (e.g. SIGKILL/crash) can leave
+	// its NFS mount behind. Clear it before touching the mount point or calling
+	// mount_nfs, otherwise mount_nfs fails with "already mounted" and the
+	// restarted process sits idle without ever serving the volume.
+	if isNFSMountAt(mp) {
+		log.Printf("clearing stale NFS mount at %s", mp)
+		exec.Command("umount", "-f", mp).Run()
+		deadline := time.Now().Add(5 * time.Second)
+		for isNFSMountAt(mp) {
+			if time.Now().After(deadline) {
+				log.Printf("stale mount at %s could not be cleared; exiting", mp)
+				os.Exit(1)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
 	os.MkdirAll(mp, 0755)
 	port := portOf(listen)
 	out, err := exec.Command("mount_nfs", "-o",
@@ -1325,9 +1361,75 @@ func autoMount(name, listen, mp string) {
 		name+":/", mp).CombinedOutput()
 	if err != nil {
 		log.Printf("mount failed: %v %s", err, out)
-	} else {
-		fmt.Printf("mounted at %s\n", mp)
+		os.Exit(1)
 	}
+	fmt.Printf("mounted at %s\n", mp)
+
+	// Confirm the mount is actually visible before treating its absence as an
+	// unmount (mount_nfs returned, but the VFS may need a moment to show it).
+	deadline := time.Now().Add(5 * time.Second)
+	for !isNFSMountAt(mp) {
+		if time.Now().After(deadline) {
+			log.Printf("mount point %s not visible after mount; unmount watcher disabled", mp)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if !isNFSMountAt(mp) {
+			log.Printf("mount point %s was unmounted; exiting", mp)
+			onUnmounted()
+			return
+		}
+	}
+}
+
+// isNFSMountAt reports whether mp is currently an NFS mount point. It reads
+// the kernel mount table instead of calling statfs(2) on mp, so it never
+// blocks on RPC timeouts when the NFS server is gone (e.g. a crashed instance
+// left a dead mount behind).
+func isNFSMountAt(mp string) bool {
+	want := filepath.Clean(mp)
+	// Getfsstat reports the canonical mount path (e.g. /private/tmp/x when the
+	// mount point was given as /tmp/x). Resolve the parent first, not mp
+	// itself, to avoid touching a potentially dead NFS mount root.
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(want)); err == nil {
+		want = filepath.Join(dir, filepath.Base(want))
+	} else if resolved, err := filepath.EvalSymlinks(want); err == nil {
+		want = resolved
+	}
+	// MNT_NOWAIT (2): return immediately from cached mount info. Without it
+	// Getfsstat may block on an NFS RPC timeout for a dead mount, and can even
+	// omit the dead mount from the returned list.
+	const mntNowait = 2
+	n, err := syscall.Getfsstat(nil, mntNowait)
+	if err != nil || n <= 0 {
+		return false
+	}
+	buf := make([]syscall.Statfs_t, n+16)
+	n, err = syscall.Getfsstat(buf, mntNowait)
+	if err != nil {
+		return false
+	}
+	for i := 0; i < n && i < len(buf); i++ {
+		if cstr(buf[i].Fstypename[:]) == "nfs" && filepath.Clean(cstr(buf[i].Mntonname[:])) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func cstr(b []int8) string {
+	out := make([]byte, 0, 64)
+	for _, c := range b {
+		if c == 0 {
+			break
+		}
+		out = append(out, byte(c))
+	}
+	return string(out)
 }
 func portOf(addr string) string {
 	_, p, _ := net.SplitHostPort(addr)

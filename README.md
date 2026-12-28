@@ -41,7 +41,7 @@ git clone https://github.com/luxuxl/webdav-mount-mac.git
 cd webdav-mount-mac && go build -o webdav-mount .
 ```
 
-依赖库：`willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`。运行时只需 `webdav-mount` 一个二进制（8.9 MB），无需 Go。
+依赖库：`willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`。运行时只需 `webdav-mount` 一个二进制，无需 Go。
 
 ## 用法
 
@@ -72,8 +72,8 @@ NAS:/
 卸载：
 ```bash
 sudo umount -f '/Volumes/要挂载的文件夹'
-# 然后结束对应的 webdav-mount 进程
 ```
+挂载点被卸载后（Finder 中推出或执行上面的命令），对应的 `webdav-mount` 进程会自动退出。
 
 ## 全部参数
 
@@ -105,21 +105,23 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 - 缓存占用本地磁盘（约等于访问过的文件总量）
 - 不支持符号链接（WebDAV 无标准符号链接语义）
 
-## 登录启动
+## 开机自启（LaunchDaemon）
 
-用 `-install-login` 把当前挂载配置装成开机自启（生成 LaunchDaemon 并加载），`-uninstall-login` 卸载：
+用 `-install-login` 把当前挂载配置安装成系统级开机自启的 LaunchDaemon 并加载，`-uninstall-login` 卸载：
 
 ```bash
-# 开启登录启动（用当前这次的命令参数作为自启配置）
+# 开启开机自启（用当前这次的命令参数作为自启配置）
 sudo webdav-mount -url '...' -user ... -pass ... -insecure \
   --server-name NAS --remote-path '/文件夹' --volume-path '/Volumes/文件夹' \
   -install-login
 
-# 关闭登录启动（按卷名定位，参数只需给对 volume-path）
+# 关闭开机自启（按卷名定位，参数只需给对 volume-path）
 sudo webdav-mount --volume-path '/Volumes/文件夹' -uninstall-login
 ```
 
 自启的 Label 为 `com.luxury.webdavmount.<卷名>`，配置文件在 `/Library/LaunchDaemons/`。
+
+安装后，在 Finder 中推出该卷或手动卸载挂载点，对应进程会自动退出且不会被立即重新挂载；下次开机、重新加载 LaunchDaemon 或重新执行挂载命令时恢复。进程异常退出时 LaunchDaemon 会自动重启并重新挂载。
 
 ## 致谢
 
