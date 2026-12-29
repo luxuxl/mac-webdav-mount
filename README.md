@@ -2,7 +2,11 @@
 
 在 macOS 上将 WebDAV 服务挂载成一块磁盘，相比于 Finder 自带挂载功能进行了一定优化
 
-思路借鉴了 FUSE-T：**用户态 NFSv3 服务器 + WebDAV 客户端**，通过 `mount_nfs` 挂到系统，不依赖内核扩展、不依赖 rclone。
+思路借鉴了 FUSE-T：
+1、webdav-mount 作为客户端与 WebDAV 服务器通信
+2、webdav-mount 在本地 (127.0.0.1) 启动一个微型 NFSv3 服务
+3、webdav-mount 负责 WebDAV 与 NFS 协议之间的翻译
+4、macOS 调用 mount_nfs 将本地 NFSv3 服务挂载到系统
 
 ```
 WebDAV Server --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
@@ -10,16 +14,16 @@ WebDAV Server --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂�
 
 ## 特性
 
-- **按需下载**：浏览/列目录/`ls`/`stat` 只读元数据，不下载内容；真正读取文件时才下载
+- 按需下载：浏览目录 (`ls`/`stat`) 只读元数据，不下载完整文件；真正读取时才下载
 - 占位文件显示真实大小和 mtime（稀疏文件，逻辑 size 正确、磁盘占用 0）
 - 读写完整：新建、追加、重命名、删除均同步回 WebDAV；下载一次后走本地缓存
 - 自定义 Finder 磁盘名和侧栏服务器名（通过 `/etc/hosts` 别名）
 - 写入先落本地缓存，稍后异步同步回 WebDAV
-- `soft` 挂载：断网快速报错不假死，重新打开自动重试
+- soft 挂载：断网快速报错不假死，重新打开自动重试
 
 ## 安装
 
-**Homebrew**（推荐，Apple Silicon）：
+Homebrew
 
 ```bash
 brew tap luxuxl/tap
@@ -27,7 +31,7 @@ brew trust luxuxl/tap        # 新 tap 首次需信任
 brew install mac-webdav-mount
 ```
 
-**预编译二进制**（不用 Homebrew 的话）：
+预编译二进制
 
 ```bash
 # 从 https://github.com/luxuxl/mac-webdav-mount/releases/latest 下载
@@ -36,14 +40,14 @@ tar -xzf webdav-mount-*.tar.gz
 sudo install -m 755 webdav-mount /usr/local/bin/
 ```
 
-**从源码构建**（需要 Go 1.25+）：
+从源码构建
+
+需要 Go 1.25+，依赖 `willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`
 
 ```bash
 git clone https://github.com/luxuxl/mac-webdav-mount.git
 cd mac-webdav-mount && go build -o webdav-mount .
 ```
-
-依赖库：`willscott/go-nfs`、`studio-b12/gowebdav`、`go-git/go-billy/v5`。运行时只需 `webdav-mount` 一个二进制，无需 Go。
 
 ## 用法
 
