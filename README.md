@@ -1,12 +1,14 @@
 # Mac WebDAV Mount
 
+## 简介
+
 在 macOS 上将 WebDAV 服务挂载成一块磁盘，相比于 Finder 自带挂载功能进行了一定优化
 
 思路借鉴了 FUSE-T：
-1、webdav-mount 作为客户端与 WebDAV 服务器通信
-2、webdav-mount 在本地 (127.0.0.1) 启动一个微型 NFSv3 服务
-3、webdav-mount 负责 WebDAV 与 NFS 协议之间的翻译
-4、macOS 调用 mount_nfs 将本地 NFSv3 服务挂载到系统
+1. webdav-mount 作为客户端与 WebDAV 服务器通信
+2. webdav-mount 在本地 (127.0.0.1) 启动一个微型 NFSv3 服务
+3. webdav-mount 负责 WebDAV 与 NFS 协议之间的翻译
+4. macOS 调用 mount_nfs 将本地 NFSv3 服务挂载到系统
 
 ```
 WebDAV Server --HTTP--> [webdav-mount] --NFSv3(127.0.0.1)--> mount_nfs --> 挂载点
@@ -81,6 +83,15 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 ```
 挂载点被卸载后（Finder 中推出或执行上面的命令），对应的 `webdav-mount` 进程会自动退出。
 
+需要开机自启时，在挂载命令末尾加 `-install-login`；按卷卸载用 `-uninstall-login`：
+
+```bash
+sudo webdav-mount -url 'https://你的NAS:5006/' -user 用户名 -pass 密码 -insecure \
+  --server-name NAS --remote-path '/要挂载的文件夹' --volume-path '/Volumes/要挂载的文件夹' \
+  -install-login
+sudo webdav-mount --volume-path '/Volumes/要挂载的文件夹' -uninstall-login
+```
+
 ## 全部参数
 
 | 参数 | 默认 | 说明 |
@@ -110,24 +121,6 @@ sudo umount -f '/Volumes/要挂载的文件夹'
 - 无并发冲突检测：多客户端同改一文件以最后 PUT 为准
 - 缓存占用本地磁盘（约等于访问过的文件总量）
 - 不支持符号链接（WebDAV 无标准符号链接语义）
-
-## 开机自启（LaunchDaemon）
-
-用 `-install-login` 把当前挂载配置安装成系统级开机自启的 LaunchDaemon 并加载，`-uninstall-login` 卸载：
-
-```bash
-# 开启开机自启（用当前这次的命令参数作为自启配置）
-sudo webdav-mount -url '...' -user ... -pass ... -insecure \
-  --server-name NAS --remote-path '/文件夹' --volume-path '/Volumes/文件夹' \
-  -install-login
-
-# 关闭开机自启（按卷名定位，参数只需给对 volume-path）
-sudo webdav-mount --volume-path '/Volumes/文件夹' -uninstall-login
-```
-
-自启的 Label 为 `com.luxury.webdavmount.<卷名>`，配置文件在 `/Library/LaunchDaemons/`。
-
-安装后，在 Finder 中推出该卷或手动卸载挂载点，对应进程会自动退出且不会被立即重新挂载；下次开机、重新加载 LaunchDaemon 或重新执行挂载命令时恢复。进程异常退出时 LaunchDaemon 会自动重启并重新挂载。
 
 ## 致谢
 
